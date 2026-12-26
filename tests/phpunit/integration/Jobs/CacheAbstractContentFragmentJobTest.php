@@ -13,12 +13,27 @@ use MediaWiki\Extension\WikiLambda\AbstractContent\AbstractWikiCaller;
 use MediaWiki\Extension\WikiLambda\AbstractContent\AbstractWikiRequest;
 use MediaWiki\Extension\WikiLambda\Jobs\CacheAbstractContentFragmentJob;
 use MediaWiki\Extension\WikiLambda\Tests\Integration\WikiLambdaAbstractModeIntegrationTestCase;
+use MediaWiki\JobQueue\JobQueueGroup;
+use MediaWiki\JobQueue\JobQueueMemory;
+use Wikimedia\ObjectCache\HashBagOStuff;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 
 /**
  * @covers \MediaWiki\Extension\WikiLambda\Jobs\CacheAbstractContentFragmentJob
  * @group Database
  */
 class CacheAbstractContentFragmentJobTest extends WikiLambdaAbstractModeIntegrationTestCase {
+
+	protected function setUp(): void {
+		parent::setUp();
+		$this->setService( 'MainObjectStash', new HashBagOStuff() );
+		ConvertibleTimestamp::setFakeTime( 1800000000 );
+	}
+
+	protected function tearDown(): void {
+		ConvertibleTimestamp::setFakeTime( false );
+		parent::tearDown();
+	}
 
 	private function buildJob( array $overrides = [] ): CacheAbstractContentFragmentJob {
 		return new CacheAbstractContentFragmentJob( array_merge( [
@@ -28,6 +43,25 @@ class CacheAbstractContentFragmentJobTest extends WikiLambdaAbstractModeIntegrat
 			'datetime' => '20260410405000',
 			'fragmentKey' => 'some-fragment-key'
 		], $overrides ) );
+	}
+
+	private function makeQueue(): JobQueueMemory {
+		return new class( [
+			'type' => 'cacheAbstractContentFragment',
+			'domain' => 'testwiki',
+			'idGenerator' => $this->getServiceContainer()->getGlobalIdGenerator()
+		] ) extends JobQueueMemory {
+			protected function supportsDelayedJobs() {
+				return true;
+			}
+		};
+	}
+
+	private function mockQueue( JobQueueMemory $queue ): JobQueueGroup {
+		$group = $this->createMock( JobQueueGroup::class );
+		$group->method( 'get' )->with( 'cacheAbstractContentFragment' )->willReturn( $queue );
+		$this->setService( 'JobQueueGroup', $group );
+		return $group;
 	}
 
 	public function testRun_success() {
@@ -124,44 +158,126 @@ class CacheAbstractContentFragmentJobTest extends WikiLambdaAbstractModeIntegrat
 		$this->assertTrue( $job->run() );
 	}
 
-	public function testRun_failedRender_serviceUnavailable() {
-		$mockRequest = $this->createMock( AbstractWikiRequest::class );
-		$mockRequest->expects( $this->once() )
-			->method( 'fetchRenderedAWFragment' )
-			->willReturn( [
-				'success' => false,
-				'value' => [
-					'msg' => 'service unavailable',
-					'httpStatusCode' => '503'
-				]
-			] );
-
-		$this->setService( 'AbstractWikiRequest', $mockRequest );
-
-		$job = $this->buildJob();
-
-		// Job returns false so that http 503 are retried
-		$this->assertFalse( $job->run() );
+	/**
+	 * @dataProvider provideRetryCases
+	 */
+	public function testRun_transientFailure(
+		int $status, ?string $header, int $count, bool $supportsDelay, ?int $minDelay, ?int $maxDelay
+	): void {
+		$request = $this->createMock( AbstractWikiRequest::class );
+		$request->expects( $this->once() )->method( 'fetchRenderedAWFragment' )->willReturn( [
+			'success' => false,
+			'value' => [ 'httpStatusCode' => (string)$status ],
+			'retryAfter' => $header
+		] );
+		$this->setService( 'AbstractWikiRequest', $request );
+		$queue = $supportsDelay ? $this->makeQueue() : new JobQueueMemory( [
+			'type' => 'cacheAbstractContentFragment',
+			'domain' => 'testwiki',
+			'idGenerator' => $this->getServiceContainer()->getGlobalIdGenerator()
+		] );
+		$group = $this->mockQueue( $queue );
+		if ( $minDelay === null ) {
+			$group->expects( $this->never() )->method( 'push' );
+		} else {
+			$group->expects( $this->once() )->method( 'push' )
+				->with( $this->callback( function ( $job ) use ( $count, $minDelay, $maxDelay ) {
+					$this->assertSame( $count + 1, $job->getParams()['retryCount'] );
+					$delay = $job->getReleaseTimestamp() - (int)ConvertibleTimestamp::time();
+					$this->assertGreaterThanOrEqual( $minDelay, $delay );
+					$this->assertLessThanOrEqual( $maxDelay, $delay );
+					return true;
+				} ) );
+		}
+		$this->assertTrue( $this->buildJob( [ 'retryCount' => $count ] )->run() );
+		// An ordinary page-driven job cannot immediately restart the chain.
+		$this->assertTrue( $this->buildJob()->run() );
 	}
 
-	public function testRun_failedRender_tooManyRequests() {
-		$mockRequest = $this->createMock( AbstractWikiRequest::class );
-		$mockRequest->expects( $this->once() )
-			->method( 'fetchRenderedAWFragment' )
-			->willReturn( [
-				'success' => false,
-				'value' => [
-					'msg' => 'too many requests',
-					'httpStatusCode' => '429'
-				]
-			] );
+	public static function provideRetryCases(): array {
+		return [
+			'503' => [ 503, null, 0, true, 60, 120 ],
+			'429' => [ 429, null, 0, true, 60, 120 ],
+			'later retry' => [ 503, null, 1, true, 120, 240 ],
+			'retry limit' => [ 503, null, 3, true, null, null ],
+			'no delayed jobs' => [ 503, null, 0, false, null, null ],
+			'seconds' => [ 429, '180', 0, true, 180, 180 ],
+			'HTTP date' => [ 429, gmdate( 'D, d M Y H:i:s \\G\\M\\T', 1800000180 ), 0, true, 180, 180 ],
+			'zero' => [ 429, '0', 0, true, 60, 120 ],
+			'past date' => [ 429, 'Wed, 21 Oct 2015 07:28:00 GMT', 0, true, 60, 120 ],
+			'relative date' => [ 429, '-1 second', 0, true, 60, 120 ],
+			'invalid' => [ 429, 'invalid', 0, true, 60, 120 ],
+			'oversized' => [ 429, '99999999999999999999999999999999', 0, true, null, null ],
+		];
+	}
 
+	public function testRun_retryChainSurvivesFreshJobsAndStopsAtLimit() {
+		$queued = [];
+		$queue = $this->makeQueue();
+		$group = $this->mockQueue( $queue );
+		$group->expects( $this->exactly( 3 ) )->method( 'push' )
+			->willReturnCallback( static function ( $job ) use ( &$queued, $queue ) {
+				$queue->push( $job );
+				$queued[] = $job;
+			} );
+		$mockRequest = $this->createMock( AbstractWikiRequest::class );
+		$attempts = 0;
+		$mockRequest->expects( $this->exactly( 4 ) )->method( 'fetchRenderedAWFragment' )
+			->willReturnCallback( function () use ( &$attempts, $queue ) {
+				if ( ++$attempts === 1 ) {
+					// A page view queues another job while the first render is in progress.
+					$fresh = $this->buildJob();
+					$queue->push( $fresh );
+					$this->assertTrue( $fresh->run() );
+				}
+				return [ 'success' => false, 'value' => [ 'httpStatusCode' => '503' ] ];
+			} );
 		$this->setService( 'AbstractWikiRequest', $mockRequest );
 
-		$job = $this->buildJob();
+		$initial = $this->buildJob();
+		$this->assertTrue( $initial->run() );
+		$this->assertCount( 1, $queued );
+		// The real memory queue must retain both the pending ordinary job and the delayed retry.
+		$this->assertSame( 2, $queue->getSize() );
+		for ( $attempt = 1; $attempt <= 3; $attempt++ ) {
+			$retry = $queued[$attempt - 1];
+			$this->assertSame( $attempt, $retry->getParams()['retryCount'] );
+			$this->assertNotSame( $initial->getDeduplicationInfo(), $retry->getDeduplicationInfo() );
+			$this->assertTrue( $this->buildJob()->run() );
+			$this->assertSame( $attempt, $attempts );
+			ConvertibleTimestamp::setFakeTime( $retry->getReleaseTimestamp() );
+			$this->assertTrue( $retry->run() );
+			// A duplicate delivery of the retry cannot execute the remote call again.
+			$this->assertTrue( $retry->run() );
+			$this->assertSame( $attempt + 1, $attempts );
+		}
+		$this->assertCount( 3, $queued );
+		$this->assertTrue( $this->buildJob()->run() );
+		$this->assertSame( 4, $attempts );
+	}
 
-		// Job returns false so that http 429 are retried
-		$this->assertFalse( $job->run() );
+	public function testRun_successfulRetryClearsCooldown() {
+		$retry = null;
+		$group = $this->mockQueue( $this->makeQueue() );
+		$group->expects( $this->once() )->method( 'push' )
+			->willReturnCallback( static function ( $job ) use ( &$retry ) {
+				$retry = $job;
+			} );
+		$request = $this->createMock( AbstractWikiRequest::class );
+		$request->expects( $this->exactly( 3 ) )->method( 'fetchRenderedAWFragment' )
+			->willReturnOnConsecutiveCalls(
+				[ 'success' => false, 'value' => [ 'httpStatusCode' => '503' ] ],
+				[ 'success' => true, 'value' => '<b>rendered</b>' ],
+				[ 'success' => true, 'value' => '<b>rendered again</b>' ]
+			);
+		$this->setService( 'AbstractWikiRequest', $request );
+		$this->assertTrue( $this->buildJob()->run() );
+		$this->assertNotNull( $retry );
+		$this->assertTrue( $retry->run() );
+		ConvertibleTimestamp::setFakeTime( $retry->getReleaseTimestamp() );
+		$this->assertTrue( $retry->run() );
+		$this->assertTrue( $retry->run() );
+		$this->assertTrue( $this->buildJob()->run() );
 	}
 
 	public function testIgnoreDuplicates() {

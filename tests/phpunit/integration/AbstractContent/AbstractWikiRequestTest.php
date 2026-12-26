@@ -118,6 +118,39 @@ class AbstractWikiRequestTest extends WikiLambdaAbstractModeIntegrationTestCase 
 		}
 	}
 
+	/**
+	 * @dataProvider provideTransientHttpResponses
+	 */
+	public function testCallRenderFunctionCall_rateLimitedRetryAfter( int $statusCode, string $body ) {
+		$factory = $this->getMockHttpFactory(
+			StatusValue::newGood(),
+			$body,
+			$statusCode,
+			'120'
+		);
+		$request = $this->buildAbstractWikiRequest( $factory );
+		try {
+			$request->callRenderFunctionCall( [ 'Z1K1' => 'Z7' ] );
+			$this->fail( 'Expected transient HTTP exception' );
+		} catch ( WikifunctionCallException $e ) {
+			$this->assertSame( $statusCode, $e->getHttpStatusCode() );
+			$this->assertSame( '120', $e->getRetryAfter() );
+			$this->assertArrayNotHasKey( 'retryAfter', $e->toArray() );
+		}
+	}
+
+	public static function provideTransientHttpResponses(): array {
+		$body = '{"error":{"code":"ratelimited","info":"Try again later"}}';
+		return [
+			'429 JSON' => [ 429, $body ],
+			'429 HTML' => [ 429, '<html>Too busy</html>' ],
+			'429 empty' => [ 429, '' ],
+			'503 JSON' => [ 503, $body ],
+			'503 HTML' => [ 503, '<html>Unavailable</html>' ],
+			'503 empty' => [ 503, '' ],
+		];
+	}
+
 	public static function provideApiErrorResponses(): array {
 		return [
 			'503 service unavailable' => [
@@ -720,6 +753,45 @@ class AbstractWikiRequestTest extends WikiLambdaAbstractModeIntegrationTestCase 
 		$this->assertSame( $expectedValue, $result );
 	}
 
+	/**
+	 * @dataProvider provideRetryMetadataVisibility
+	 */
+	public function testFetchRenderedAWFragment_retryMetadataIsTransient( bool $includeRetryAfter ) {
+		$factory = $this->getMockHttpFactory(
+			StatusValue::newGood(), '<html>Too busy</html>', HttpStatus::TOO_MANY_REQUESTS, '120'
+		);
+		$expectedValue = [
+			'success' => false,
+			'value' => [
+				'msg' => 'apierror-abstractwiki_run_fragment-rate-limited',
+				'httpStatusCode' => 429,
+				'zerror' => null,
+				'params' => []
+			],
+			'renderDate' => '20260514040500'
+		];
+		$store = $this->getMockFragmentStoreForSetter( [
+			'topicQid' => 'Q42',
+			'languageZid' => 'Z1002',
+			'datetime' => '20260514040500',
+			'fragmentKey' => 'hashed-fragment',
+			'value' => $expectedValue
+		] );
+		$request = $this->buildAbstractWikiRequest( $factory, $store );
+		$result = $request->fetchRenderedAWFragment(
+			[ 'Z1K1' => 'Z7' ], 'Q42', 'Z1002', '20260514040500', 'hashed-fragment',
+			includeRetryAfter: $includeRetryAfter
+		);
+		if ( $includeRetryAfter ) {
+			$expectedValue['retryAfter'] = '120';
+		}
+		$this->assertSame( $expectedValue, $result );
+	}
+
+	public static function provideRetryMetadataVisibility(): array {
+		return [ 'job' => [ true ], 'other callers' => [ false ] ];
+	}
+
 	public function testFetchRenderedAWFragment_userErrorWithoutZError() {
 		// API-level 400: the remote API rejected the request before execution.
 		// No ZError is present — just an HTTP error code.
@@ -1084,12 +1156,16 @@ class AbstractWikiRequestTest extends WikiLambdaAbstractModeIntegrationTestCase 
 	private function getMockHttpFactory(
 		StatusValue $status,
 		string $content,
-		int $httpStatusCode
+		int $httpStatusCode,
+		?string $retryAfter = null
 	): HttpRequestFactory {
 		$httpRequest = $this->createMock( MWHttpRequest::class );
 		$httpRequest->method( 'execute' )->willReturn( $status );
 		$httpRequest->method( 'getContent' )->willReturn( $content );
 		$httpRequest->method( 'getStatus' )->willReturn( $httpStatusCode );
+		$httpRequest->method( 'getResponseHeader' )
+			->with( 'Retry-After' )
+			->willReturn( $retryAfter );
 		$httpRequest
 			->expects( $this->once() )
 			->method( 'setHeader' )
