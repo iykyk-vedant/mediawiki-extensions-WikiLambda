@@ -10,12 +10,14 @@
 namespace MediaWiki\Extension\WikiLambda\Tests\Integration;
 
 use MediaWiki\Extension\WikiLambda\AbstractContent\AbstractWikiCaller;
+use MediaWiki\Extension\WikiLambda\AbstractContent\AbstractWikiRequest;
 use MediaWiki\Extension\WikiLambda\AWStorage\AWFragment;
 use MediaWiki\Extension\WikiLambda\AWStorage\MainStashAWFragmentStore;
 use MediaWiki\Extension\WikiLambda\Jobs\CacheAbstractContentFragmentJob;
 use MediaWiki\Extension\WikiLambda\Language\WikifunctionsLanguage;
 use MediaWiki\Extension\WikiLambda\ZObjectUtils;
 use MediaWiki\JobQueue\JobQueueGroup;
+use MediaWiki\JobQueue\JobQueueMemory;
 use OverflowException;
 use Wikimedia\ObjectCache\BagOStuff;
 use Wikimedia\ObjectCache\HashBagOStuff;
@@ -141,6 +143,53 @@ class MainStashAWFragmentStoreTest extends WikiLambdaAbstractModeIntegrationTest
 		$fragmentStore->getRenderedAWFragment(
 			$fragment, 'Q42', $this->language, $datetime, true, new AbstractWikiCaller( 'Reader', true )
 		);
+	}
+
+	/**
+	 * @dataProvider provideCooldownFragmentStates
+	 */
+	public function testGetterDuringRetryCooldownDoesNotQueue( bool $stale ): void {
+		$fragment = [ 'Z1K1' => 'Z89' ];
+		$qid = 'Q42';
+		$fragmentKey = ZObjectUtils::makeCacheKeyFromZObject( $fragment, false );
+		$readTime = '20260814032900';
+		$queue = new JobQueueMemory( [
+			'type' => 'cacheAbstractContentFragment',
+			'domain' => 'testwiki',
+			'idGenerator' => $this->getServiceContainer()->getGlobalIdGenerator()
+		] );
+		$group = $this->createMockJobQueueGroup();
+		$group->method( 'get' )->willReturn( $queue );
+		$group->expects( $this->never() )->method( 'push' );
+		$this->setService( 'JobQueueGroup', $group );
+		$this->setService( 'MainObjectStash', $this->stash );
+		$store = new MainStashAWFragmentStore( $group, $this->stash );
+		if ( $stale ) {
+			$store->setRenderedAWFragment(
+				$qid, $this->language->getZid(), '20260812202900', $fragmentKey,
+				[ 'success' => true, 'value' => '<b>stale</b>' ]
+			);
+		}
+		$request = $this->createMock( AbstractWikiRequest::class );
+		$request->expects( $this->once() )->method( 'fetchRenderedAWFragment' )
+			->willReturn( [ 'success' => false, 'value' => [ 'httpStatusCode' => '503' ] ] );
+		$this->setService( 'AbstractWikiRequest', $request );
+		$job = new CacheAbstractContentFragmentJob( [
+			'fragment' => $fragment,
+			'qid' => $qid,
+			'language' => $this->language->getZid(),
+			'datetime' => $readTime,
+			'fragmentKey' => $fragmentKey
+		] );
+		$this->assertTrue( $job->run() );
+
+		$result = $store->getRenderedAWFragment( $fragment, $qid, $this->language, $readTime );
+		$this->assertSame( $stale, $result->isStale() );
+		$this->assertSame( !$stale, $result->isMissing() );
+	}
+
+	public static function provideCooldownFragmentStates(): array {
+		return [ 'missing' => [ false ], 'stale' => [ true ] ];
 	}
 
 	public function testGetterMissingValue_noRevalidate(): void {

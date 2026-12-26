@@ -117,6 +117,7 @@ class AbstractWikiRequest {
 	 * @param string $fragmentKey
 	 * @param bool $freshResult Ask Wikifunctions for a fresh result, bypassing its caches (T442987)
 	 * @param ?AbstractWikiCaller $caller Who Wikifunctions charges the call to; null if logged out
+	 * @param bool $includeRetryAfter Include transient retry metadata for the job caller only
 	 * @return array
 	 */
 	public function fetchRenderedAWFragment(
@@ -126,9 +127,11 @@ class AbstractWikiRequest {
 		string $datetime,
 		string $fragmentKey,
 		bool $freshResult = false,
-		?AbstractWikiCaller $caller = null
+		?AbstractWikiCaller $caller = null,
+		bool $includeRetryAfter = false
 	): array {
 		$renderedValue = [];
+		$retryAfter = null;
 
 		// 1. Build the Z825 function call with the fragment as composition implementation
 		$functionCall = $this->buildRenderAWFragmentCall(
@@ -167,6 +170,7 @@ class AbstractWikiRequest {
 			// 2.2. If failure, log and prepare the error payload to be stored
 			$renderedValue[ 'success' ] = false;
 			$renderedValue[ 'value' ] = $e->toArray();
+			$retryAfter = $includeRetryAfter ? $e->getRetryAfter() : null;
 
 			// ... with the freshness metadata of the failed response, if any (T441561)
 			if ( $e->getFreshnessMetadata() ) {
@@ -243,6 +247,10 @@ class AbstractWikiRequest {
 			$renderedValue
 		);
 
+		if ( $retryAfter !== null ) {
+			// Return this only to the job; do not persist or expose it in the API response.
+			$renderedValue[ 'retryAfter' ] = $retryAfter;
+		}
 		return $renderedValue;
 	}
 
@@ -515,6 +523,22 @@ class AbstractWikiRequest {
 		// Decode the response and check that content is a valid JSON object.
 		// If that's not the case, there's an unknown internal server error
 		$responseData = json_decode( $request->getContent(), true );
+		// A proxy or overloaded service can refuse a request without a JSON API error.
+		if (
+			$apiHttpStatusCode === HttpStatus::TOO_MANY_REQUESTS ||
+			$apiHttpStatusCode === HttpStatus::SERVICE_UNAVAILABLE
+		) {
+			$errorCode = is_array( $responseData ) ? ( $responseData['error']['code'] ?? null ) : null;
+			throw new WikifunctionCallException(
+				$apiHttpStatusCode === HttpStatus::TOO_MANY_REQUESTS
+					? 'apierror-abstractwiki_run_fragment-rate-limited'
+					: 'apierror-abstractwiki_run_fragment-service-unavailable',
+				$apiHttpStatusCode,
+				apiErrorCode: is_string( $errorCode ) ? $errorCode : null,
+				retryAfter: $request->getResponseHeader( 'Retry-After' )
+			);
+		}
+
 		if ( !is_array( $responseData ) ) {
 			throw new WikifunctionCallException(
 				'apierror-abstractwiki_run_fragment-unknown-error',
@@ -534,25 +558,6 @@ class AbstractWikiRequest {
 		//   * 400/Z518 - ZObject type mismatch
 		if ( array_key_exists( 'error', $responseData ) ) {
 			$errorCode = (string)( $responseData[ 'error' ][ 'code' ] ?? '' );
-			// For 429, Wikifunctions limits how much we request at once; this does not tell us
-			// its load. Try again later.
-			if ( $apiHttpStatusCode === HttpStatus::TOO_MANY_REQUESTS ) {
-				throw new WikifunctionCallException(
-					'apierror-abstractwiki_run_fragment-rate-limited',
-					$apiHttpStatusCode,
-					apiErrorCode: $errorCode
-				);
-			}
-
-			// For 503, currently unavailable, try again later.
-			if ( $apiHttpStatusCode === HttpStatus::SERVICE_UNAVAILABLE ) {
-				throw new WikifunctionCallException(
-					'apierror-abstractwiki_run_fragment-service-unavailable',
-					$apiHttpStatusCode,
-					apiErrorCode: $errorCode
-				);
-			}
-
 			// For 403, permissions error, return forbidden. So too if Wikifunctions refused our
 			// OAuth credentials (T444403), which it does with HTTP status 200.
 			if (

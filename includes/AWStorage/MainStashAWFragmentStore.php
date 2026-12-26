@@ -99,6 +99,11 @@ class MainStashAWFragmentStore extends AWFragmentStore {
 		string $fragmentKey,
 		?AbstractWikiCaller $caller
 	): void {
+		if ( CacheAbstractContentFragmentJob::isInRetryCooldown(
+			$this->stash, $topicQid, $language->getZid(), $fragmentKey
+		) ) {
+			return;
+		}
 		$revalidateJob = new CacheAbstractContentFragmentJob( [
 			'fragment' => $fragment,
 			'qid' => $topicQid,

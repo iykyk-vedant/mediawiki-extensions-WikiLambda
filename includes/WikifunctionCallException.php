@@ -35,6 +35,7 @@ class WikifunctionCallException extends Exception {
 	 * @param ?string $apiErrorCode Code of the API error that Wikifunctions answered with, if
 	 *  any, e.g. a refusal of our OAuth credentials, for the logs. Not part of toArray(),
 	 *  for the same reason. (T444403)
+	 * @param ?string $retryAfter Retry-After response header, for delayed job retries.
 	 */
 	public function __construct(
 		private readonly string $msg,
@@ -42,7 +43,8 @@ class WikifunctionCallException extends Exception {
 		private readonly ?stdClass $zerror = null,
 		private readonly array $params = [],
 		private readonly array $freshnessMetadata = [],
-		private readonly ?string $apiErrorCode = null
+		private readonly ?string $apiErrorCode = null,
+		private readonly ?string $retryAfter = null
 	) {
 		parent::__construct( $this->getMessageObject()->text() );
 	}
@@ -92,6 +94,13 @@ class WikifunctionCallException extends Exception {
 	 */
 	public function getApiErrorCode(): ?string {
 		return $this->apiErrorCode;
+	}
+
+	/**
+	 * @return string|null
+	 */
+	public function getRetryAfter(): ?string {
+		return $this->retryAfter;
 	}
 
 	/**
